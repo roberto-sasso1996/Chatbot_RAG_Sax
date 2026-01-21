@@ -1,0 +1,14 @@
+D: Cos'è questo servizio?
+R: È un chatbot di supporto che aiuta gli utenti a trovare informazioni sul prodotto.
+
+D: Come posso creare un account?
+R: Puoi creare un account cliccando su "Registrati" nella pagina principale.
+
+D: Ho dimenticato la password, cosa posso fare?
+R: Usa la funzione "Password dimenticata" nella pagina di login.
+
+D: Il servizio è gratuito?
+R: È disponibile una prova gratuita di 14 giorni.
+
+D: Posso cancellare il mio account?
+R: Sì, puoi cancellarlo dalle impostazioni del profilo.
