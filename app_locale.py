@@ -4,7 +4,8 @@ from answerer import RAGAnswerer
 bot = RAGAnswerer()
 
 def chat_fn(message, history):
-    return bot.answer(message)
+    for partial in bot.stream_answer(message, history):
+        yield partial
 
 demo = gr.ChatInterface(
     fn=chat_fn,

@@ -4,8 +4,9 @@ load_dotenv()
 
 from langchain_community.vectorstores import FAISS
 from langchain_openai import OpenAIEmbeddings, ChatOpenAI
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.output_parsers import StrOutputParser
+from langchain_core.messages import HumanMessage, AIMessage
 
 from router import build_router
 
@@ -43,11 +44,41 @@ class RAGAnswerer:
              "Se il contesto è irrilevante o insufficiente, rispondi: "
              "'Mi dispiace, non ho trovato informazioni sufficienti nel contesto.'\n"
              "Contesto:\n{context}"),
+            MessagesPlaceholder("chat_history"),
+            ("human", "{question}")
+        ])
+        self.condense_prompt = ChatPromptTemplate.from_messages([
+            ("system",
+             "Riformula l'ultima domanda dell'utente come domanda autonoma e completa, "
+             "usando la cronologia della conversazione per risolvere riferimenti impliciti "
+             "(es. 'e per Docker invece?'). Se la domanda è già autonoma, restituiscila invariata. "
+             "Rispondi SOLO con la domanda riformulata, senza commenti."),
+            MessagesPlaceholder("chat_history"),
             ("human", "{question}")
         ])
         self.embeddings = OpenAIEmbeddings()
         self._stores = {}
         self._route_cache = {}
+
+    @staticmethod
+    def _to_messages(history):
+        """Converte la history di Gradio (lista di coppie utente/bot) in messaggi LangChain."""
+        messages = []
+        for turn in history or []:
+            user_msg, bot_msg = turn[0], turn[1]
+            if user_msg:
+                messages.append(HumanMessage(content=user_msg))
+            if bot_msg:
+                messages.append(AIMessage(content=bot_msg))
+        return messages
+
+    def _condense_question(self, question: str, chat_history) -> str:
+        if not chat_history:
+            return question
+        return (self.condense_prompt | self.llm | StrOutputParser()).invoke({
+            "question": question,
+            "chat_history": chat_history
+        }).strip()
 
     def _route(self, question: str) -> str:
         key = question.strip().lower()
@@ -91,24 +122,30 @@ class RAGAnswerer:
 
         return context, "\n".join(sources_unique)
 
-    def answer(self, question: str) -> str:
+    def _retrieve(self, question: str):
+        manuale = self._route(question)
+        vectorstore = self._load_vectorstore(manuale)
+
+        query = f"Definizione e spiegazione introduttiva: {question}"
+        retriever = vectorstore.as_retriever(search_kwargs={"k": 8 if manuale == "manuale3" else 6})
+
+        docs = retriever.invoke(query)
+        context, sources = self._format_docs_and_sources(docs)
+        return manuale, context, sources
+
+    def answer(self, question: str, history=None) -> str:
         if not question or not question.strip():
             return "⚠️ Scrivi una domanda prima di inviare."
 
         try:
-            manuale = self._route(question)
-
-            vectorstore = self._load_vectorstore(manuale)
-
-            query = f"Definizione e spiegazione introduttiva: {question}"
-            retriever = vectorstore.as_retriever(search_kwargs={"k": 8 if manuale == "manuale3" else 6})
-
-            docs = retriever.invoke(query)
-            context, sources = self._format_docs_and_sources(docs)
+            chat_history = self._to_messages(history)
+            standalone_question = self._condense_question(question, chat_history)
+            manuale, context, sources = self._retrieve(standalone_question)
 
             answer = (self.prompt | self.llm | StrOutputParser()).invoke({
                 "context": context,
-                "question": question
+                "question": question,
+                "chat_history": chat_history
             })
 
             return (
@@ -120,6 +157,39 @@ class RAGAnswerer:
             return f"⚠️ {e}"
         except Exception:
             return (
+                "⚠️ Si è verificato un errore durante l'elaborazione della risposta "
+                "(es. problema di connessione o di configurazione). Riprova tra poco."
+            )
+
+    def stream_answer(self, question: str, history=None):
+        """Genera la risposta in streaming, un frammento di testo alla volta."""
+        if not question or not question.strip():
+            yield "⚠️ Scrivi una domanda prima di inviare."
+            return
+
+        try:
+            chat_history = self._to_messages(history)
+            standalone_question = self._condense_question(question, chat_history)
+            manuale, context, sources = self._retrieve(standalone_question)
+
+            partial = f"📌 Manuale scelto: {manuale}\n\n"
+            yield partial
+
+            chain = self.prompt | self.llm | StrOutputParser()
+            for token in chain.stream({
+                "context": context,
+                "question": question,
+                "chat_history": chat_history
+            }):
+                partial += token
+                yield partial
+
+            partial += f"\n\n🔎 Fonti:\n{sources if sources else '- (nessuna)'}"
+            yield partial
+        except IndexNotFoundError as e:
+            yield f"⚠️ {e}"
+        except Exception:
+            yield (
                 "⚠️ Si è verificato un errore durante l'elaborazione della risposta "
                 "(es. problema di connessione o di configurazione). Riprova tra poco."
             )
