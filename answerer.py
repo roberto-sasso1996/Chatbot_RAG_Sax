@@ -1,3 +1,4 @@
+import os
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -9,9 +10,30 @@ from langchain_core.output_parsers import StrOutputParser
 from router import build_router
 
 BASE_INDEX_DIR = "faiss_index"
+MANUALI_VALIDI = ("manuale1", "manuale2", "manuale3")
+
+
+class IndexNotFoundError(RuntimeError):
+    """Indice FAISS mancante: va eseguito ingest.py."""
+
 
 class RAGAnswerer:
     def __init__(self):
+        if not os.getenv("OPENAI_API_KEY"):
+            raise RuntimeError(
+                "OPENAI_API_KEY non impostata. Configurala nel file .env prima di avviare l'app."
+            )
+
+        mancanti = [
+            m for m in MANUALI_VALIDI
+            if not os.path.isdir(os.path.join(BASE_INDEX_DIR, m))
+        ]
+        if mancanti:
+            raise IndexNotFoundError(
+                f"Indice FAISS mancante per: {', '.join(mancanti)}. "
+                "Esegui 'python ingest.py' per generarlo prima di avviare l'app."
+            )
+
         self.router = build_router()
         self.llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
         self.prompt = ChatPromptTemplate.from_messages([
@@ -24,7 +46,20 @@ class RAGAnswerer:
             ("human", "{question}")
         ])
         self.embeddings = OpenAIEmbeddings()
-        self._stores = {}  
+        self._stores = {}
+        self._route_cache = {}
+
+    def _route(self, question: str) -> str:
+        key = question.strip().lower()
+        if key in self._route_cache:
+            return self._route_cache[key]
+
+        manuale = self.router.invoke({"question": question}).strip()
+        if manuale not in MANUALI_VALIDI:
+            manuale = "manuale1"
+
+        self._route_cache[key] = manuale
+        return manuale
 
     def _load_vectorstore(self, manuale: str):
         if manuale in self._stores:
@@ -57,25 +92,34 @@ class RAGAnswerer:
         return context, "\n".join(sources_unique)
 
     def answer(self, question: str) -> str:
-        manuale = self.router.invoke({"question": question}).strip()
-        if manuale not in ("manuale1", "manuale2", "manuale3"):
-            manuale = "manuale1"
+        if not question or not question.strip():
+            return "⚠️ Scrivi una domanda prima di inviare."
 
-        vectorstore = self._load_vectorstore(manuale)
+        try:
+            manuale = self._route(question)
 
-        query = f"Definizione e spiegazione introduttiva: {question}"
-        retriever = vectorstore.as_retriever(search_kwargs={"k": 8 if manuale == "manuale3" else 6})
+            vectorstore = self._load_vectorstore(manuale)
 
-        docs = retriever.invoke(query)
-        context, sources = self._format_docs_and_sources(docs)
+            query = f"Definizione e spiegazione introduttiva: {question}"
+            retriever = vectorstore.as_retriever(search_kwargs={"k": 8 if manuale == "manuale3" else 6})
 
-        answer = (self.prompt | self.llm | StrOutputParser()).invoke({
-            "context": context,
-            "question": question
-        })
+            docs = retriever.invoke(query)
+            context, sources = self._format_docs_and_sources(docs)
 
-        return (
-            f"📌 Manuale scelto: {manuale}\n\n"
-            f"{answer}\n\n"
-            f"🔎 Fonti:\n{sources if sources else '- (nessuna)'}"
-        )
+            answer = (self.prompt | self.llm | StrOutputParser()).invoke({
+                "context": context,
+                "question": question
+            })
+
+            return (
+                f"📌 Manuale scelto: {manuale}\n\n"
+                f"{answer}\n\n"
+                f"🔎 Fonti:\n{sources if sources else '- (nessuna)'}"
+            )
+        except IndexNotFoundError as e:
+            return f"⚠️ {e}"
+        except Exception:
+            return (
+                "⚠️ Si è verificato un errore durante l'elaborazione della risposta "
+                "(es. problema di connessione o di configurazione). Riprova tra poco."
+            )

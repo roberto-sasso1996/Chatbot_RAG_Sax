@@ -1,11 +1,10 @@
 import gradio as gr
-from rag import build_rag_chain
+from answerer import RAGAnswerer
 
-chain = build_rag_chain()
+bot = RAGAnswerer()
 
 def chat_fn(message, history):
-    answer = chain.invoke(message)
-    return answer
+    return bot.answer(message)
 
 demo = gr.ChatInterface(
     fn=chat_fn,
